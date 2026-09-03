@@ -1,0 +1,1610 @@
+---
+title: "IDS572_Assig3"
+author: "Tanya"
+date: "2025-11-06"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## SETUP
+
+```{r}
+#list.files()
+#install.packages('xgboost')
+#install.packages("randomForest")
+library('tidyverse')
+library(readr)
+library(dplyr)
+library(tidytext)
+library(SnowballC)
+library(textstem)
+library(glmnet)
+library(xgboost)
+library(pROC)
+library(randomForest)
+library(ranger)
+```
+
+## LOAD DATA 
+```{r}
+#rm(list = ls())
+#gc()
+resReviewsData <- read_csv2('/Users/tanyasrivastava/Desktop/DM/assignment3/yelpRestaurantReviews_sample.csv')
+glimpse(resReviewsData)
+colMeans(is.na(resReviewsData))
+```
+
+## DATA PREPRATION - Extract Random sample of 15K reviews based on unique review_id considering limitation of processing power.
+```{r}
+library(dplyr)
+library(readr)
+
+## DATASET for data exploration --> rrdata sample = 15000
+
+# step1 - Extract 15K random sample based on unique review_id
+set.seed(123)
+rrdata <- resReviewsData %>% distinct(review_id, .keep_all = TRUE) %>% slice_sample(n = 15000)
+
+# step2 - Rename the 'stars Review' column to 'stars'
+rrdata <- rrdata %>% rename(stars = starsReview)
+
+
+```
+
+##DATA EXPLORATION
+#Q1a.How many reviews and how many restaurants are there in the data? Are the number of reviews distributed similarly across restaurants?
+```{r}
+
+# 1 Number of reviews (rows)
+nreviews <- rrdata %>% distinct(review_id) %>% nrow()
+
+# 2 Number of restaurants (unique businesses)
+nrestaurants <- rrdata %>%
+  filter(!is.na(business_id)) %>%
+  distinct(business_id) %>%
+  nrow()
+
+# 3 Distribution of number o#f reviews across restaurants
+reviews_per_restaurant <- rrdata %>%
+  filter(!is.na(business_id)) %>%
+  count(business_id, name, name = "nreviews") %>%
+  arrange(desc(nreviews))
+
+# summary stats
+distribution_summary <- reviews_per_restaurant %>%
+  summarise(
+    restaurants = n(),
+    min = min(nreviews),
+    q1  = quantile(nreviews, 0.25),
+    median = median(nreviews),
+    mean = mean(nreviews),
+    q3  = quantile(nreviews, 0.75),
+    max = max(nreviews)
+  )
+nreviews; nrestaurants
+head(reviews_per_restaurant, 20)
+distribution_summary
+
+```
+
+#Q1bi  Identify are the top 25 and bottom 25 restaurants by review ratings; which cities are they in?  Is there a difference in number of reviews, in general, between the top rated and worst rated restaurants?
+```{r}
+# Top and bottom 25 restaurants by review ratings, also return the count of review for each restaurant
+
+review_summary <- rrdata %>% group_by(name, city) %>%
+  summarise( avgReviewStars = mean(stars), n_reviews = n(),
+ .groups = "drop")  
+top_25 <- review_summary %>% top_n(25, avgReviewStars)
+bottom_25 <- review_summary %>% top_n(-25, avgReviewStars)
+
+# Which cities are they in? (counts and proportion)
+
+top_25_cities <- top_25 %>%
+  count(city, name = "n") %>%
+  mutate(prop = round(100 * n / sum(n), 2)) %>%
+  arrange(desc(n))
+
+bottom_25_cities <- bottom_25 %>%
+  count(city, name = "n") %>%
+  mutate(prop = round(100 * n / sum(n), 2)) %>%
+  arrange(desc(n))
+
+top_25_cities
+bottom_25_cities
+```
+
+## ADDITIONAL EXPLORATION: Relation & Difference between stars and starsBusiness
+```{r}
+library(tidyverse)
+
+#number of reviews by star-rating
+rrdata %>% group_by(stars) %>% count()
+
+#hist(rrdata$stars)
+ggplot(rrdata, aes(x= funny, y=stars)) +geom_point()
+ggplot(rrdata, aes(x= cool, y=stars)) +geom_point()
+ggplot(rrdata, aes(x= useful, y=stars)) +geom_point()
+
+
+#How do review-stars relate to stars for the businesses
+rrdata %>%   group_by(starsBusiness) %>% tally() 
+    #are these distributed similarly with the review stars which you obtained above?
+
+#Scatter plot - it is better to use geom_jitter instead of geom_point here so that 
+rrdata %>%  ggplot( aes(x = starsBusiness, y = stars)) +
+     geom_jitter(alpha = 0.2, width = 0.2, height = 0.2) +
+     labs( title = "Individual Review Rating vs Business Star Rating",
+            x = "Business Star Rating",
+            y = "Individual Review Star Rating")
+
+#We can add a smoothed trend line to see if there is a pattern
+rrdata %>%  ggplot( aes(x = starsBusiness, y = stars)) +
+     geom_jitter(alpha = 0.2, width = 0.2, height = 0.2) +
+     geom_smooth(method = "lm", color = "red") +
+     labs( title = "Individual Review Rating vs Business Star Rating",
+            x = "Business Star Rating",
+            y = "Individual Review Star Rating")
+
+
+#To see differences, we can also calculate the difference between the stars and starsBusiness values, and do a histogram
+rrdata %>%  mutate(rating_diff = stars - starsBusiness) %>% 
+     ggplot( aes(x = rating_diff)) +
+       geom_histogram(binwidth = 0.5, fill = "steelblue", color = "white") +
+         labs(title = "Difference Between Review Rating and Business Star Rating",
+              x = "stars - starBusiness",
+              y = "Number of Reviews")
+
+```
+#Q1bii Identify restaurants which have the most inconsistent ratings – you can use std-dev of ratings. Is there any relationship between inconsistent ratings and the average ratings of 
+restaurants?  
+```{r}
+
+library(tidyverse)
+
+#Inconsistent ratings
+inconsistent_restaurants <- rrdata %>% group_by(name, city, categories) %>%       summarise(avgRating = mean(stars),
+               sdRating = sd(stars),
+               minRating = min(stars, na.rm = TRUE),
+               maxRating = max(stars, na.rm = TRUE),
+               nr = n(), .groups = "drop") %>% arrange(desc(sdRating))
+
+#Plot inconsistently rated restaurants by their average rating
+inconsistent_restaurants %>%
+          ggplot(aes(x = avgRating, y = sdRating, size = nr)) +
+          geom_point(alpha = 0.6) +
+          labs(title = "Restaurant Rating Consistency", x = "Average Rating",
+               y = "Standard Deviation of Ratings", size = "Number of Reviews")
+ 
+# check the geography spread of reviews by locations
+starsbystate_count <- rrdata %>%
+  filter(!is.na(state)) %>%
+  count(state, name = "n") %>%
+  arrange(desc(n))
+
+##uncomment for colored plot
+## check the geography spread of reviews by postcodes
+starsby_zipcode <- rrdata %>%
+  filter(!is.na(postal_code)) %>%
+  count(postal_code, name = "n") %>%
+  arrange(desc(n))
+starsby_zipcode %>% head(20) 
+
+# inconsistent_restaurants %>%
+ # ggplot(aes(
+  #  x = avgRating,
+   # y = sdRating,
+    #size = nr,
+    #color = city
+  #)) +
+ # geom_point(alpha = 0.7) +
+#  labs(
+  #  title = "Restaurant Rating Consistency by City",
+   # x = "Average Rating",
+  #  y = "Standard Deviation of Ratings",
+   # size = "Number of Reviews",
+  #  color = "City"
+  #) +
+  # theme_minimal()
+
+
+```
+
+##1C OBTAINING DATASET FOR MODEL DEVELOPMENT WITH TRAINING LABEL
+```{r}
+library(dplyr)
+
+#mutate stars label column (slabel) combining star rating  1&2 as negative (0) and combining star rating 4 and 5 as positive (1) class for model development and stars rating 3 as neutral. 
+
+rrdata <- rrdata %>%
+  mutate(
+    slabel = case_when(
+      stars %in% c(1, 2) ~ "negative",      # 1–2 stars → negative
+      stars == 3          ~ "neutral", # 3 stars  → neutral
+      stars %in% c(4, 5) ~ "positive"       # 4–5 stars → positive
+    ),
+    slabel = factor(slabel, levels = c("negative", "neutral", "positive"))
+  )
+
+##SUMMARY STATS
+summary(rrdata)
+#number of reviews by star-rating
+rrdata %>% group_by(stars) %>% count()
+#number of reviews by class label - IMPORTANT TO KEEP IN MIND CLASS IMBALANCE 
+slabel_summary <- rrdata %>%
+  count(slabel, name = "n") %>%              
+  mutate(
+    prop = n / sum(n),                    
+    pct  = round(100 * prop, 2)              
+  )
+
+slabel_summary
+
+```
+
+## PREPROCESSING - TOKENIZATION
+```{r}
+library(tidytext)
+library(SnowballC)
+library(textstem)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+
+#STEP1: tokenize the text of the reviews in the column named 'text'
+rrTokens <- rrdata %>% select(review_id, stars, text ) %>% unnest_tokens(word, text) # keeping only the review_id and stars (review stars) and text (review text)
+rrTokens %>% distinct(word) %>% dim() # Distinct tokens
+
+## REVIEW/ Understand TOKENIZATION
+
+#count the total occurrences of different words, & sort by most frequent
+rrTokens %>% count(word, sort=TRUE) %>% top_n(10)
+
+#dimensions
+dim(rrTokens)
+
+#header of tokens
+head(rrTokens)
+
+#Distinct terms
+rrTokens %>% distinct(word) %>% dim()
+
+#STEP2: remove stop words
+rrTokens <- rrTokens %>% anti_join(stop_words)
+rrTokens %>% distinct(word) %>% dim() #compare with earlier to find fraction of tokens w/stop words
+
+#STEP3: Count the total occurrences of different words, & sort by most frequent
+rrTokens %>% count(word, sort=TRUE) %>% top_n(10)
+
+#Step4: Removing words that are not in at least 10 reviews i.e. are rare and / or contain digits
+rareWords <-rrTokens %>% count(word, sort=TRUE) %>% filter(n<10) # finding rare words
+rareWords
+xx <- anti_join (rrTokens, rareWords) # removing rare words by creating temp data set xx
+
+
+# Review xx to look for other words that lack relevance 
+xx %>% count(word, sort=TRUE) %>% view()
+
+# removing words/ terms that contain digits 
+xx <- xx %>% filter(!str_detect(word, "[0-9]"))
+rrTokens <- xx
+
+
+#Review final DTM
+ 
+rrTokens %>% distinct(word) %>% dim()
+
+```
+
+# PREPROCESSING - Lemmatization
+```{r , cache=TRUE}
+
+rrTokens_lemm<-rrTokens %>%  mutate(word_lemma = textstem::lemmatize_words(word))
+   #Check the original words, and their stemmed-words and word-lemmas
+
+```
+
+# PREPROCESSING VECTOR SPACE REPRESENTATION Term-frequency, tf-idf
+```{r  message=FALSE , cache=TRUE}
+
+#We may want to filter out words with less than 3 characters and those with more than 15 characters
+rrTokens<-rrTokens %>% filter(str_length(word)<=3 | str_length(word)<=15)
+
+
+rrTokens<- rrTokens %>% group_by(review_id, stars) %>% count(word)
+
+#count total number of words by review, and add this in a column
+totWords<-rrTokens  %>% group_by(review_id) %>%  count(word, sort=TRUE) %>% summarise(total=sum(n))
+xx<-left_join(rrTokens, totWords)
+  # now n/total gives the tf values
+xx<-xx %>% mutate(tf=n/total)
+head(xx)
+
+#We can use the bind_tfidf function to calculate the tf, idf and tfidf values
+# (https://www.rdocumentation.org/packages/tidytext/versions/0.2.2/topics/bind_tf_idf)
+rrTokens<-rrTokens %>% bind_tf_idf(word, review_id, n)
+
+head(rrTokens)
+
+```
+
+#Q2 What are some words in the restaurant reviews that are indicative of positive and negative sentiment – identify at least 25 in each category (positive & negative)
+```{r}
+#Analyse words by star rating 
+
+#Check words by star rating of reviews
+rrTokens %>% group_by(stars) %>% count(word, sort=TRUE) %>% arrange(desc(stars)) %>% View()
+
+#proportion of word occurrence by star ratings
+ws <- rrTokens %>% group_by(stars) %>% count(word, sort=TRUE)
+ws <- ws %>% group_by(stars) %>% mutate(prop=n/sum(n))
+
+#check the proportion of 'love' among reviews with 1,2,..5 stars 
+ws %>% filter(word=='love')
+
+#what are the most commonly used words by star rating
+ws %>% group_by(stars) %>% arrange(stars, desc(prop)) %>% View()
+
+#to see the top 20 words by star ratings
+ws %>% group_by(stars) %>% arrange(stars, desc(prop)) %>% filter(row_number()<=20) %>% View()
+
+## Visualize top 20 words in each star rating
+ws_top <- ws %>%
+group_by(stars) %>% top_n(20, prop) %>% ungroup() %>% mutate(word = reorder_within(word, prop, stars))
+
+ggplot(ws_top, aes(word, prop)) +
+  geom_col() +
+  coord_flip() +
+  scale_x_reordered() + # important when using reorder_within
+  facet_wrap(~ stars, scales = "free_y") +
+  labs(
+    title = "Top 20 Words by Star Rating",
+    x = "Word",
+    y = "Proportion within Rating"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.y  = element_text(size = 8),
+    axis.text.x  = element_text(size = 8),
+    strip.text   = element_text(size = 10, face = "bold"),
+    plot.title   = element_text(size = 12, face = "bold") )
+
+##plot without words like ‘food’, ‘time’ that are common across ratings
+generic_words <- c("food", "time", "restaurant", "service")
+
+ws %>%
+  filter(!word %in% generic_words) %>%  
+  group_by(stars) %>%
+  slice_max(prop, n = 20, with_ties = FALSE) %>%   # top 20 by prop per star
+  ungroup() %>%
+  mutate(word = reorder_within(word, prop, stars)) %>%  
+  ggplot(aes(word, prop, fill = word)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  scale_x_reordered() +                     
+  facet_wrap(~ stars, scales = "free_y") +
+  labs(
+    title = "Top 25 Words by Star Rating (excluding generic words e.g.food/time/restaurant/service)",
+    x = "Word",
+    y = "Proportion within star rating"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.y = element_text(size = 7),
+    strip.text = element_text(face = "bold"))
+
+## TOP 25 POSITIVE and Negative words based on totws for future comparisions 
+xx <- ws %>%
+  group_by(word) %>%
+  summarise(
+    totWS = sum(stars * prop),   
+    .groups = "drop")
+
+# Top 25 "most positive" words (highest totWS)
+positive25 <- xx %>%
+  top_n(25, totWS) %>%
+  arrange(desc(totWS))
+
+# Top 25 "most negative" words (lowest totWS)
+negative25 <- xx %>%
+  top_n(-25, totWS) %>%
+  arrange(totWS)
+positive25
+negative25
+
+```
+
+## Q3a.How many terms in your data match the terms in each of these dictionaries?  
+```{r}
+install.packages("tidytext")
+install.packages("textdata") 
+library(tidytext)
+library(dplyr)
+
+#Get dictionaries:
+bing <- get_sentiments("bing")
+afinn <- get_sentiments("afinn")
+nrc <- get_sentiments("nrc")
+
+##BING LIU
+
+#Summary table of token matching based on review_id
+rrSenti_bing <- rrTokens %>% inner_join(get_sentiments("bing"), by = "word") %>% 
+summarise( dict= "bing", n_unique_terms = n_distinct(word), total_token_matches = sum(n))
+
+##one number of total tokens match with Bing
+rrSenti_bing_overall <- rrTokens %>% inner_join(get_sentiments("bing"), by = "word") %>%
+  ungroup() %>% summarise( dict = "bing", n_unique_terms     = n_distinct(word), total_token_matches = sum(n))
+
+#AFINN 
+
+#Summary table of token matching based on review_id
+rrSenti_afinn <- rrTokens %>% inner_join(get_sentiments("afinn"), by = "word") %>% 
+summarise( dict = "afinn", n_unique_terms = n_distinct(word), total_token_matches = sum(n) )
+##one number of total tokens match with Afinn
+rrSenti_afinn_overall <- rrTokens %>% inner_join(get_sentiments("afinn"), by = "word") %>%
+ungroup() %>% summarise( dict = "afinn", n_unique_terms = n_distinct(word), total_token_matches = sum(n))
+
+#NRC 
+
+# Summary table of token matching based on review_id
+rrSenti_nrc <- rrTokens %>% inner_join(get_sentiments("nrc"), by = "word") %>% 
+summarise( dict = "nrc", n_unique_terms = n_distinct(word), total_token_matches = sum(n) )
+##one number of total tokens match with NRC
+rrSenti_nrc_overall <- rrTokens %>% inner_join(get_sentiments("nrc"), by = "word") %>% 
+  ungroup() %>% summarise( dict = "nrc", n_unique_terms = n_distinct(word), total_token_matches = sum(n))
+
+##COMPARISION of all three dictionaries 
+
+rrSenti_overall <- bind_rows(
+  rrSenti_bing_overall,
+  rrSenti_afinn_overall,
+  rrSenti_nrc_overall)
+
+rrSenti_overall
+
+```
+
+
+##Q3b Consider the positive and negative terms you determined in Question 2,which of these terms occur in each of the three dictionaries?
+
+```{r}
+#Bing 
+
+#Join tokens with Bing dictionary (token-level data)
+rrSenti_bing_tokens <- rrTokens %>% 
+  inner_join(get_sentiments("bing"), by = "word")
+
+#Count occurrences of positive/negative sentiment words (Bing) across all reviews
+xx <- rrSenti_bing_tokens %>% 
+  group_by(word, sentiment) %>% 
+  summarise(totOcc = sum(n), .groups = "drop") %>% 
+  arrange(sentiment, desc(totOcc))
+
+#Negate the counts for negative sentiment words
+xx <- xx %>% 
+  mutate(totOcc = ifelse(sentiment == "positive", totOcc, -totOcc))
+
+#Top 25 most positive and top 25 most negative (by signed frequency)
+top_bing_words <- rbind(
+  top_n(xx, 25, totOcc),   # top positive
+  top_n(xx, 25, -totOcc)    # top negative 
+  )
+
+#Visualization 
+top_bing_words %>% 
+  mutate(word = reorder(word, totOcc)) %>% 
+  ggplot(aes(word, totOcc, fill = sentiment)) +
+  geom_col() +
+  coord_flip() +
+  labs( title = "Top Positive and Negative Words - Bing", x = NULL, y = "Signed total occurrences" )
+
+##NRC
+
+#how often each word–sentiment pair appears with NRC.
+
+rrSenti_nrc <- rrTokens %>% 
+  inner_join(get_sentiments("nrc"), by = "word") %>% 
+  group_by(word, sentiment) %>% 
+  summarise(totOcc = sum(n), .groups = "drop") %>% 
+  arrange(sentiment, desc(totOcc))
+
+#totOcc positive for good, negative for bad
+xx <- rrSenti_nrc %>% 
+  mutate(
+    goodBad = ifelse(
+      sentiment %in% c("anger", "disgust", "fear", "sadness", "negative"),
+      -totOcc,  # bad → negative sign
+      ifelse(
+        sentiment %in% c("positive", "joy", "anticipation", "trust"),
+        totOcc,   # good → positive sign
+        0         # others (surprise, etc.) treated as neutral 
+        ))) %>% 
+  ungroup()
+
+top_nrc_words <- bind_rows(
+  top_n(xx, 20, goodBad),   # top “good” words
+  top_n(xx, 20, -goodBad)    # top “bad” words (most negative goodBad) 
+  )
+
+#Visualization 
+top_nrc_words %>% 
+  mutate(word = reorder(word, goodBad),
+         goodBadType = ifelse(goodBad >= 0, "good", "bad")) %>% 
+  ggplot(aes(word, goodBad, fill = goodBadType)) +
+  geom_col() +
+  coord_flip() +
+  labs( x = NULL, y = "Signed total occurrences (NRC good vs bad)", title = "Top NRC 'good' and 'bad' words in Yelp reviews")
+
+#Afinn
+
+#Join tokens with AFINN (each word has a numeric value -5 to +5)
+rrSenti_afinn <- rrTokens %>% 
+  inner_join(get_sentiments("afinn"), by = "word")
+  
+#Aggregate to word level i.e. sum(value * n) across all reviews
+xx_afinn <- rrSenti_afinn %>% 
+  group_by(word) %>% 
+  summarise(
+    totalScore = sum(value * n),   #positive if word used in positive context overall
+    .groups = "drop" )
+
+#Take top positive and top negative words (change 25 to 20 if you like)
+top_afinn_words <- bind_rows(
+  top_n(xx_afinn, 25, totalScore),   # most positive
+  top_n(xx_afinn, 25, -totalScore)    # most negative
+)
+
+#Visualization
+top_afinn_words %>% 
+  mutate(
+    sentiment = if_else(totalScore >= 0, "positive", "negative"),
+    word      = reorder(word, totalScore)
+  ) %>% 
+  ggplot(aes(word, totalScore, fill = sentiment)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    x = NULL,
+    y = "AFINN total score (sum of value × count)",
+    title = "Top positive and negative words by AFINN"
+  )
+
+```
+
+
+#Q3b
+#SUMMARY
+```{r}
+library(textdata)
+
+#Recap/ Context of positive and negative terms from Q2.
+positive_terms <- positive25 %>% 
+  distinct(word)
+
+negative_terms <- negative25 %>% 
+  distinct(word)
+
+#Bing dictionary
+
+pos_bing <- positive_terms %>% 
+  inner_join(get_sentiments("bing"),  by = "word") %>% 
+  mutate(dict = "bing")
+
+neg_bing <- negative_terms %>% 
+  inner_join(get_sentiments("bing"),  by = "word") %>% 
+  mutate(dict = "bing")
+
+
+#NRC
+
+pos_nrc <- positive_terms %>% 
+  inner_join(get_sentiments("nrc"),   by = "word") %>% 
+  mutate(dict = "nrc")
+
+neg_nrc <- negative_terms %>% 
+  inner_join(get_sentiments("nrc"),   by = "word") %>% 
+  mutate(dict = "nrc")
+
+#AFINN
+
+pos_afinn <- positive_terms %>% 
+  inner_join(get_sentiments("afinn"), by = "word") %>% 
+  mutate(dict = "afinn")
+
+neg_afinn <- negative_terms %>% 
+  inner_join(get_sentiments("afinn"), by = "word") %>% 
+  mutate(dict = "afinn")
+
+##COMPARISON:
+
+#All positive matches in one table
+pos_dict_matches <- bind_rows(pos_bing, pos_nrc, pos_afinn)
+pos_dict_matches
+
+#All negative matches in one table
+neg_dict_matches <- bind_rows(neg_bing, neg_nrc, neg_afinn)
+neg_dict_matches
+
+```
+
+##Q4b
+```{r}
+#performance evaluation- Bing 
+
+#match tokens with Bing
+rrSenti_bing <- rrTokens %>%inner_join(get_sentiments("bing"), by = "word")
+
+#summarise positive/negative sentiment words per review
+revSenti_bing <- rrSenti_bing %>%
+  group_by(review_id, stars) %>%
+  summarise(
+    nwords = n(),
+    posSum = sum(sentiment == "positive"),
+    negSum = sum(sentiment == "negative"),
+    .groups = "drop" )
+
+#proportions and sentiScore = posProp - negProp
+revSenti_bing <- revSenti_bing %>%
+  mutate(
+    posProp    = posSum / nwords,
+    negProp    = negSum / nwords,
+    sentiScore = posProp - negProp )
+
+#hiLo based on stars; prediction based on sentiScore > 0
+revSenti_bing <- revSenti_bing %>%
+  mutate(
+    hiLo      = ifelse(stars <= 2, -1, ifelse(stars >= 4, 1, 0)),
+    pred_hiLo = ifelse(sentiScore > 0, 1, -1) )
+
+xx_bing <- revSenti_bing %>% filter(hiLo != 0)
+table(actual = xx_bing$hiLo, predicted = xx_bing$pred_hiLo)
+bing_acc <- mean(xx_bing$hiLo == xx_bing$pred_hiLo)
+bing_acc
+
+#Performance evaluation  - NRC
+
+#match tokens with NRC
+rrSenti_nrc <- rrTokens %>%
+  inner_join(get_sentiments("nrc"), by = "word")
+
+#map NRC emotions to +1 / -1 / 0 (good / bad / neutral)
+rrSenti_nrc <- rrSenti_nrc %>%
+  mutate(
+    sentiVal = case_when(
+      sentiment %in% c("anger", "disgust", "fear", "sadness", "negative") ~ -1,
+      sentiment %in% c("positive", "joy", "anticipation", "trust") ~  1,
+      TRUE ~  0))
+
+#aggregate per review
+revSenti_nrc <- rrSenti_nrc %>%
+  group_by(review_id, stars) %>%
+  summarise(
+    nwords  = n(),
+    sentiSum = sum(sentiVal),
+    .groups = "drop" )
+
+#hiLo based on stars; prediction based on sentiSum > 0
+revSenti_nrc <- revSenti_nrc %>%
+  mutate(
+    hiLo = ifelse(stars <= 2, -1, ifelse(stars >= 4, 1, 0)),
+    pred_hiLo = ifelse(sentiSum > 0, 1, -1) )
+
+xx_nrc <- revSenti_nrc %>% filter(hiLo != 0)
+table(actual = xx_nrc$hiLo, predicted = xx_nrc$pred_hiLo)
+nrc_acc <- mean(xx_nrc$hiLo == xx_nrc$pred_hiLo)
+nrc_acc
+
+#Performance evaluation- Afinn
+
+#match tokens with AFINN
+rrSenti_afinn <- rrTokens %>%
+  inner_join(get_sentiments("afinn"), by = "word")
+
+#aggregate per review: sum of value
+revSenti_afinn <- rrSenti_afinn %>%
+  group_by(review_id, stars) %>%
+  summarise(
+    nwords  = n(),
+    sentiSum = sum(value),
+    .groups = "drop" )
+
+#hiLo based on stars; prediction based on sentiSum > 0
+revSenti_afinn <- revSenti_afinn %>%
+  mutate(
+    hiLo = ifelse(stars <= 2, -1, ifelse(stars >= 4, 1, 0)),
+    pred_hiLo = ifelse(sentiSum > 0, 1, -1) )
+
+xx_afinn <- revSenti_afinn %>% filter(hiLo != 0)
+table(actual = xx_afinn$hiLo, predicted = xx_afinn$pred_hiLo)
+afinn_acc <- mean(xx_afinn$hiLo == xx_afinn$pred_hiLo)
+afinn_acc
+
+##COMPARISION
+
+dict_perf <- tibble(
+  dict = c("bing", "nrc", "afinn"),
+  accuracy = c(bing_acc, nrc_acc, afinn_acc) )
+
+dict_perf
+
+```
+
+##Q5. Develop models to predict review sentiment. 
+#perform binary sentiment.4-5 is positive,1-2 is negative. 3 is dropped
+#Feature sets: BING, NRC, AFINN, UNION, BROADER
+#Models: Lasso-logit (glmnet,alpha=1), Random Forest(ranger), XGBoost
+
+#5.(c) Develop models using only the sentiment dictionary terms – try the three different dictionaries; how do the dictionaries compare in terms of predictive performance? Then with a combination of the three dictionaries, ie. combine all dictionary terms.
+
+#LASSO
+```{r}
+rrData <- rrData %>%
+  mutate(
+    review_id = as.character(review_id),
+    #Define binary target
+    y = if_else(stars >= 4, 1L, 0L))
+
+#using existing rrTokens
+rrTokens <- rrTokens %>%
+  mutate(
+    review_id = as.character(review_id),
+    word = str_to_lower(word),
+    # apply stemming to tokens
+    word = SnowballC::wordStem(word, language = "en")
+  )
+
+#Load sentiment dictionaries (bing, afinn, nrc)
+bing_lex  <- get_sentiments("bing") %>%
+  mutate(
+    word = str_to_lower(word),
+    word = SnowballC::wordStem(word, language = "en")
+  ) %>%
+  distinct(word, .keep_all = FALSE)
+
+afinn_lex <- get_sentiments("afinn") %>%
+  mutate(
+    word = str_to_lower(word),
+    word = SnowballC::wordStem(word, language = "en")
+  ) %>%
+  distinct(word, .keep_all = FALSE)
+
+nrc_lex   <- get_sentiments("nrc") %>%
+  mutate(
+    word = str_to_lower(word),
+    word = SnowballC::wordStem(word, language = "en")
+  ) %>%
+  distinct(word, .keep_all = FALSE)
+
+dictA_words <- unique(bing_lex$word)
+dictB_words <- unique(afinn_lex$word)
+dictC_words <- unique(nrc_lex$word)
+
+#Combined dictionary: union of all three
+combined_words <- sort(unique(c(dictA_words, dictB_words, dictC_words)))
+
+#Helper: build sparse DTM from rrTokens for a dict
+make_dtm_for_dict <- function(tokens_df, dict_words) {
+#Keep only tokens that appear in the given dictionary
+  tokens_filt <- tokens_df %>%
+    filter(word %in% dict_words)
+  
+  if (nrow(tokens_filt) == 0L) {
+    stop("No tokens matched the dictionary terms. Check preprocessing.")}
+  
+#Count tokens per (review_id, word)
+doc_term_counts <- tokens_filt %>% count(review_id, word, name = "n")
+  
+#Build sparse document-term matrix:rows=review_id,cols=dictionary words,values=counts
+  dtm <- doc_term_counts %>%
+    cast_sparse(review_id, word, n)
+  return(dtm) }
+
+#Build DTMs for each dictionary and then combined
+dtm_dictA    <- make_dtm_for_dict(rrTokens, dictA_words) # bing
+dtm_dictB    <- make_dtm_for_dict(rrTokens, dictB_words) # afinn
+dtm_dictC    <- make_dtm_for_dict(rrTokens, dictC_words) # nrc
+dtm_combined <- make_dtm_for_dict(rrTokens, combined_words) # union
+
+sizes <- rbind(
+  DictA    = dim(dtm_dictA),
+  DictB    = dim(dtm_dictB),
+  DictC    = dim(dtm_dictC),
+  Combined = dim(dtm_combined) )
+
+colnames(sizes) <- c("n_docs", "n_terms")
+cat("Document–term matrix sizes (rows = documents, cols = terms):\n")
+print(sizes)
+
+#Threshold & metrics helpers. Use Youden’s J threshold from 5.(a)
+#define metrics_at function
+metrics_at <- function(y_true, p_hat, thr) {
+  pred <- as.integer(p_hat >= thr)
+  TP <- sum(pred == 1 & y_true == 1)
+  TN <- sum(pred == 0 & y_true == 0)
+  FP <- sum(pred == 1 & y_true == 0)
+  FN <- sum(pred == 0 & y_true == 1)
+
+  acc <- (TP + TN) / length(y_true)
+  sens <- ifelse((TP + FN) == 0, NA, TP / (TP + FN))  # recall
+  spec <- ifelse((TN + FP) == 0, NA, TN / (TN + FP))
+  prec <- ifelse((TP + FP) == 0, NA, TP / (TP + FP))
+  f1 <- ifelse(is.na(prec) | is.na(sens) | (prec + sens) == 0, NA, 2 * prec * sens / (prec + sens))
+
+  auc_val <- tryCatch(
+    { pROC::auc(response = y_true, predictor = p_hat) %>% as.numeric() }, error = function(e) NA_real_ )
+tibble::tibble(
+    accuracy = acc,
+    sensitivity = sens,
+    specificity = spec,
+    precision = prec,
+    F1 = f1,
+    AUC = auc_val ) }
+
+#Helper: train and evaluate glmnet on one DTM
+fit_eval_glmnet <- function(X, dict_name, alpha_val = 1) {
+  #Align y to the rownames of this X
+  doc_ids <- rownames(X)
+  y <- rrData %>%
+    dplyr::select(review_id, y) %>%
+    dplyr::distinct() %>%
+    dplyr::filter(review_id %in% doc_ids) %>%
+    dplyr::arrange(match(review_id, doc_ids)) %>%
+    dplyr::pull(y)
+  
+  stopifnot(length(y) == nrow(X))
+  
+  #Train/test split specific to this DTM
+  set.seed(123)
+  n <- length(y)
+  train_idx <- sample(seq_len(n), size = floor(0.7 * n))  # 70% train
+  test_idx  <- setdiff(seq_len(n), train_idx)
+  X_train <- X[train_idx, , drop = FALSE]
+  X_test  <- X[test_idx,  , drop = FALSE]
+  y_train <- y[train_idx]
+  y_test  <- y[test_idx]
+  
+  #CV glmnet with AUC
+  set.seed(123)
+  cvfit <- cv.glmnet(
+    x = X_train,
+    y = y_train,
+    family = "binomial",
+    type.measure = "auc",
+    alpha = alpha_val )
+  best_lambda <- cvfit$lambda.1se
+  
+  #Predicted probabilities
+  p_train <- as.numeric(predict(cvfit, newx = X_train, s = best_lambda, type = "response"))
+  p_test  <- as.numeric(predict(cvfit, newx = X_test,  s = best_lambda, type = "response"))
+  
+  #Threshold on TRAIN via Youden's J
+  thr <- choose_threshold_youden(y_train, p_train)
+  
+  #Metrics on TEST
+  metrics <- metrics_at(y_test, p_test, thr) %>%
+    dplyr::mutate(
+      dict = dict_name,
+      model = paste0("glmnet_alpha_", alpha_val),
+      lambda = best_lambda,
+      threshold = thr ) %>%
+    dplyr::select(dict, model, lambda, threshold, dplyr::everything())
+  
+  list(
+    metrics = metrics,
+    cvfit = cvfit,
+    p_train = p_train,
+    p_test = p_test ) }
+
+#Fit models for each dictionary and combined
+# Lasso (alpha = 1) for each dictionary
+res_dictA_lasso <- fit_eval_glmnet(dtm_dictA,"DictA_bing",alpha_val = 1)
+res_dictB_lasso <- fit_eval_glmnet(dtm_dictB,"DictB_afinn",alpha_val = 1)
+res_dictC_lasso <- fit_eval_glmnet(dtm_dictC,"DictC_nrc",alpha_val = 1)
+res_combined_lasso <- fit_eval_glmnet(dtm_combined,"Combined_3_dicts",alpha_val = 1)
+
+#Ridge (alpha = 0) to compare
+res_dictA_ridge <- fit_eval_glmnet(dtm_dictA,"DictA_bing",alpha_val = 0)
+res_dictB_ridge <- fit_eval_glmnet(dtm_dictB,"DictB_afinn",alpha_val = 0)
+res_dictC_ridge <- fit_eval_glmnet(dtm_dictC,"DictC_nrc",alpha_val = 0)
+res_combined_ridge <- fit_eval_glmnet(dtm_combined,"Combined_3_dicts", alpha_val = 0)
+
+#Compare dictionary performance
+metrics_all <- bind_rows(
+  res_dictA_lasso$metrics,
+  res_dictB_lasso$metrics,
+  res_dictC_lasso$metrics,
+  res_combined_lasso$metrics,
+  res_dictA_ridge$metrics,
+  res_dictB_ridge$metrics,
+  res_dictC_ridge$metrics,
+  res_combined_ridge$metrics )
+
+#View full metrics table
+metrics_all %>%
+  arrange(desc(AUC)) %>%
+  select(dict, model, AUC, accuracy, sensitivity, specificity, F1, threshold, lambda) %>%
+  print(n = Inf)
+
+#Since we need only lasso,
+#Compare dictionary performance
+metrics_lasso <- bind_rows(
+  res_dictA_lasso$metrics,
+  res_dictB_lasso$metrics,
+  res_dictC_lasso$metrics,
+  res_combined_lasso$metrics)
+
+#View full metrics table
+metrics_lasso %>%
+  arrange(desc(AUC)) %>%
+  select(dict, model, AUC, accuracy, sensitivity, specificity, F1, threshold, lambda) %>%
+  print(n = Inf)
+
+```
+
+#XGB
+```{r}
+#train and evaluate XGBoost on one DTM
+fit_eval_xgb <- function(X, dict_name) {
+#Align y to the rownames of this X
+doc_ids <- rownames(X)
+y <- rrData %>%
+dplyr::select(review_id, y) %>%
+dplyr::distinct() %>%
+dplyr::filter(review_id %in% doc_ids) %>%
+dplyr::arrange(match(review_id, doc_ids)) %>%
+dplyr::pull(y)
+  
+stopifnot(length(y) == nrow(X))
+  
+#Train/test split
+set.seed(123)
+n <- length(y)
+train_idx <- sample(seq_len(n), size = floor(0.7 * n))  # 70% train
+test_idx  <- setdiff(seq_len(n), train_idx)
+  
+X_train <- X[train_idx, , drop = FALSE]
+X_test  <- X[test_idx,  , drop = FALSE]
+y_train <- y[train_idx]
+y_test  <- y[test_idx]
+  
+#Create xgboost matrices
+dtrain <- xgboost::xgb.DMatrix(data = X_train, label = y_train)
+dtest  <- xgboost::xgb.DMatrix(data = X_test,  label = y_test)
+  
+#We fix a reasonable set of parameters and use xgb.cv to choose the best number of boosting rounds (nrounds) based on AUC with early stopping.
+params <- list(
+objective = "binary:logistic",
+eval_metric = "auc",
+max_depth = 6,
+eta = 0.1,
+subsample = 0.8,
+colsample_bytree = 0.8)
+  
+set.seed(123)
+cv <- xgboost::xgb.cv(
+params = params,
+data = dtrain,
+nrounds = 500,
+nfold = 5,
+early_stopping_rounds = 20,
+verbose = 0 )
+  
+best_nrounds <- cv$best_iteration
+best_cv_auc  <- cv$evaluation_log$test_auc_mean[cv$best_iteration]
+  
+#Train final model on full training set with best_nrounds
+  set.seed(123)
+  xgb_model <- xgboost::xgb.train(
+    params  = params,
+    data    = dtrain,
+    nrounds = best_nrounds,
+    verbose = 0)
+  
+#Predicted probabilities
+p_train <- predict(xgb_model, dtrain)
+p_test  <- predict(xgb_model, dtest)
+  
+#Threshold on TRAIN via Youden's J (same rule as glmnet)
+thr <- choose_threshold_youden(y_train, p_train)
+  
+#Metrics on TEST using your metrics_at()
+metrics <- metrics_at(y_test, p_test, thr) %>%
+dplyr::mutate(
+dict = dict_name,
+model = "xgboost",
+best_nrounds = best_nrounds,
+cv_auc_mean = best_cv_auc,
+threshold = thr) %>%
+dplyr::select(dict, model, best_nrounds, cv_auc_mean, threshold, dplyr::everything())
+  
+list(
+metrics = metrics,
+xgb_model = xgb_model,
+best_nrounds = best_nrounds )}
+
+#XGBoost models for each dictionary-based DTM
+res_dictA_xgb <- fit_eval_xgb(dtm_dictA,"DictA_bing")
+res_dictB_xgb <- fit_eval_xgb(dtm_dictB,"DictB_afinn")
+res_dictC_xgb <- fit_eval_xgb(dtm_dictC,"DictC_nrc")
+res_combined_xgb <- fit_eval_xgb(dtm_combined, "Combined_3_dicts")
+
+metrics_xgb_all <- bind_rows(
+  res_dictA_xgb$metrics,
+  res_dictB_xgb$metrics,
+  res_dictC_xgb$metrics,
+  res_combined_xgb$metrics )
+
+metrics_xgb_all %>%
+  arrange(desc(AUC)) %>%
+  select(dict, model, best_nrounds, cv_auc_mean, AUC, accuracy, sensitivity, specificity, F1, threshold) %>%
+  print(n = Inf)
+
+```
+
+#RF
+```{r}
+library(ranger)
+
+#Helper: train and evaluate Random Forest(ranger) on one DTM
+fit_eval_rf <- function(X, dict_name, ntree = 100) {
+# Align y to the rownames of this X
+doc_ids <- rownames(X)
+y <- rrData %>%
+dplyr::select(review_id, y) %>%
+dplyr::distinct() %>%
+dplyr::filter(review_id %in% doc_ids) %>%
+dplyr::arrange(match(review_id, doc_ids)) %>%
+dplyr::pull(y)
+  
+stopifnot(length(y) == nrow(X))
+  
+#Convert the FULL DTM once. it guarantees same columns for train/test
+X_df <- as.data.frame(as.matrix(X))
+p <- ncol(X_df)
+ mtry_val <- max(1L, floor(sqrt(p)))   #standard RF default
+  
+#Train/test split
+set.seed(123)
+n <- length(y)
+train_idx <- sample(seq_len(n), size = floor(0.7 * n))
+test_idx  <- setdiff(seq_len(n), train_idx)
+  
+X_train_df <- X_df[train_idx, , drop = FALSE]
+X_test_df  <- X_df[test_idx,  , drop = FALSE]
+y_train <- y[train_idx]
+y_test  <- y[test_idx]
+  
+#Fit ranger model using x/y interface
+set.seed(123)
+rf_model <- ranger::ranger(
+x = X_train_df,
+y = factor(y_train),
+num.trees = ntree,
+mtry = mtry_val,
+probability = TRUE,
+importance = "none")
+  
+#Predicted probabilities (class "1")
+p_train <- predict(rf_model, data = X_train_df)$predictions[, "1"]
+p_test  <- predict(rf_model, data = X_test_df)$predictions[, "1"]
+  
+#Train AUC (for info)
+train_auc <- pROC::auc(response = y_train, predictor = p_train) %>% as.numeric()
+  
+#Threshold on TRAIN via Youden's J
+thr <- choose_threshold_youden(y_train, p_train)
+  
+#Metrics on TEST
+metrics <- metrics_at(y_test, p_test, thr) %>%
+dplyr::mutate(
+dict = dict_name,
+model = "ranger_rf",
+ntree = ntree,
+mtry = mtry_val,
+train_auc = train_auc,
+threshold = thr ) %>%
+dplyr::select(dict, model, ntree, mtry, train_auc, threshold, dplyr::everything())
+  
+list(
+metrics   = metrics,
+rf_model  = rf_model,
+best_mtry = mtry_val ) }
+
+#Random Forest models for each dictionary DTM
+res_dictA_rf <- fit_eval_rf(dtm_dictA,"DictA_bing")
+res_dictB_rf <- fit_eval_rf(dtm_dictB,"DictB_afinn")
+res_dictC_rf <- fit_eval_rf(dtm_dictC,"DictC_nrc")
+res_combined_rf <- fit_eval_rf(dtm_combined,"Combined_3_dicts")
+
+metrics_rf_all <- bind_rows(
+res_dictA_rf$metrics,
+res_dictB_rf$metrics,
+res_dictC_rf$metrics,
+res_combined_rf$metrics )
+
+metrics_rf_all %>%
+arrange(desc(AUC)) %>%
+select(dict, model, ntree, mtry, train_auc,
+AUC, accuracy, sensitivity, specificity, F1, threshold) %>%
+print(n = Inf)
+
+```
+
+#5.(d) Develop models using a broader list of terms (i.e. not restricted to the dictionary terms only) – how do you obtain these terms? Will you use stemming or lemmatization here, and why?
+
+#LASSO
+```{r}
+data("stop_words", package = "tidytext")
+
+#Tokenize,remove stopwords,lemmatize
+rrTokens_broad <- rrData %>%
+  select(review_id, y, text) %>%
+  unnest_tokens(word, text) %>%
+  mutate(word = str_to_lower(word)) %>%
+  anti_join(stop_words, by = "word") %>%
+  mutate( lemma = textstem::lemmatize_words(word) )
+
+#Build vocabulary from corpus (min document frequency filter)
+min_df <- 5  
+
+vocab_terms <- rrTokens_broad %>%
+  distinct(review_id, lemma) %>%
+  count(lemma, name = "doc_freq") %>%
+  filter(doc_freq >= min_df) %>%
+  pull(lemma)
+
+#Create document–term counts on lemmatized tokens
+doc_term_counts_broad <- rrTokens_broad %>%
+  filter(lemma %in% vocab_terms) %>%
+  count(review_id, lemma, name = "n")
+
+#Compute tf-idf for each (review_id, lemma) pair
+doc_term_tfidf_broad <- doc_term_counts_broad %>%
+  bind_tf_idf(term = lemma, document = review_id, n = n)
+
+#Cast to sparse matrix (rows = docs, cols = lemmatized terms)
+dtm_broad_tfidf <- doc_term_tfidf_broad %>%
+  cast_sparse(review_id, lemma, tf_idf)
+
+#dim(dtm_broad_tfidf)
+sizes_broad <- rbind(Broad_tfidf = dim(dtm_broad_tfidf))
+
+colnames(sizes_broad) <- c("n_docs", "n_terms")
+
+cat("Broader-term tf-idf matrix size (rows = documents, cols = terms):\n")
+print(sizes_broad)
+
+#Fit ridge and lasso models using your existing helper
+res_broad_ridge <- fit_eval_glmnet(dtm_broad_tfidf, "Broad_terms_tfidf", alpha_val = 0)
+res_broad_lasso <- fit_eval_glmnet(dtm_broad_tfidf, "Broad_terms_tfidf", alpha_val = 1)
+
+metrics_broad <- bind_rows(res_broad_ridge$metrics,res_broad_lasso$metrics)
+
+metrics_broad %>%
+  arrange(desc(AUC)) %>%
+  select(dict, model, AUC, accuracy, sensitivity, specificity, F1, threshold, lambda) %>%
+  print(n = Inf)
+
+#since we are considering only lasso,
+res_broad_lasso$metrics %>%
+  arrange(desc(AUC)) %>%
+  select(dict, model, AUC, accuracy, sensitivity, specificity, F1, threshold, lambda) %>%
+  print(n = Inf)
+
+```
+
+#XGB
+```{r}
+fit_eval_xgb <- function(X, dict_name) {
+#Align y to the rownames of this DTM
+doc_ids <- rownames(X)
+y <- rrData %>%
+dplyr::select(review_id, y) %>%
+dplyr::distinct() %>%
+dplyr::filter(review_id %in% doc_ids) %>%
+dplyr::arrange(match(review_id, doc_ids)) %>%
+dplyr::pull(y)
+  
+stopifnot(length(y) == nrow(X))
+  
+#Train/test split
+set.seed(123)
+n <- length(y)
+train_idx <- sample(seq_len(n), size = floor(0.7 * n))
+test_idx  <- setdiff(seq_len(n), train_idx)
+  
+X_train <- X[train_idx, , drop = FALSE]
+X_test  <- X[test_idx,  , drop = FALSE]
+y_train <- y[train_idx]
+y_test  <- y[test_idx]
+  
+#DMatrix objects for xgboost (sparse Matrix is fine)
+dtrain <- xgb.DMatrix(data = X_train, label = y_train)
+  
+#XGB parameters
+params <- list(
+objective = "binary:logistic",
+eval_metric = "auc",
+max_depth = 6,
+eta = 0.1,
+subsample = 0.8,
+colsample_bytree = 0.8 )
+  
+#Cross-validated AUC to pick best nrounds
+set.seed(123)
+cv <- xgb.cv(
+params = params,
+data = dtrain,
+nrounds = 500,
+nfold = 5,
+early_stopping_rounds = 20,
+verbose = 0)
+  
+best_nrounds <- cv$best_iteration
+best_cv_auc  <- cv$evaluation_log$test_auc_mean[cv$best_iteration]
+  
+#Train final model on full train
+set.seed(123)
+xgb_model <- xgb.train(
+params = params,
+data = dtrain,
+nrounds = best_nrounds,
+verbose = 0)
+  
+#Predictions
+p_train <- predict(xgb_model, newdata = dtrain)
+p_test <- predict(xgb_model, newdata = xgb.DMatrix(data = X_test))
+  
+#Threshold on TRAIN via Youden’s J
+thr <- choose_threshold_youden(y_train, p_train)
+  
+#Metrics on test
+metrics <- metrics_at(y_test, p_test, thr) %>%
+dplyr::mutate(
+dict = dict_name,
+model = "xgboost_broad_tfidf",
+best_nrounds = best_nrounds,
+cv_auc_mean = best_cv_auc,
+threshold = thr) %>%
+dplyr::select(dict, model, best_nrounds, cv_auc_mean, AUC, accuracy, sensitivity, specificity, F1, threshold, dplyr::everything())
+  
+list(
+    metrics   = metrics,
+    xgb_model = xgb_model )}
+
+#Broader-term tf-idf matrix size (for XGB and glmnet – same DTM)
+sizes_broad <- rbind(Broad_tfidf = dim(dtm_broad_tfidf))
+colnames(sizes_broad) <- c("n_docs", "n_terms")
+
+cat("Broader-term tf-idf matrix size (rows = documents, cols = terms):\n")
+print(sizes_broad)
+
+res_broad_xgb <- fit_eval_xgb(dtm_broad_tfidf, "Broad_terms_tfidf")
+metrics_broad_xgb <- res_broad_xgb$metrics
+metrics_broad_xgb %>%
+dplyr::select(dict, model, best_nrounds, cv_auc_mean,
+                AUC, accuracy, sensitivity, specificity, F1, threshold) %>%
+  print(n = Inf)
+```
+
+#RF
+```{r}
+library(ranger)
+
+#Helper: Random Foreston any DTM
+fit_eval_rf <- function(X, dict_name, ntree = 100) {
+#Align y to the rownames of this X
+doc_ids <- rownames(X)
+y <- rrData %>%
+dplyr::select(review_id, y) %>%
+dplyr::distinct() %>%
+dplyr::filter(review_id %in% doc_ids) %>%
+dplyr::arrange(match(review_id, doc_ids)) %>%
+dplyr::pull(y)
+  
+stopifnot(length(y) == nrow(X))
+  
+#Convert FULL DTM once so train/test share identical columns
+X_df <- as.data.frame(as.matrix(X))
+p <- ncol(X_df)
+mtry_val <- max(1L, floor(sqrt(p)))   #standard RF default
+  
+#Train/test split
+set.seed(123)
+n <- length(y)
+train_idx <- sample(seq_len(n), size = floor(0.7 * n))
+test_idx<- setdiff(seq_len(n), train_idx)
+  
+X_train_df <- X_df[train_idx, , drop = FALSE]
+X_test_df <- X_df[test_idx,  , drop = FALSE]
+y_train <- y[train_idx]
+y_test <- y[test_idx]
+  
+#Fit ranger model with x/y interface
+set.seed(123)
+rf_model <- ranger::ranger(
+x = X_train_df,
+y = factor(y_train),
+num.trees = ntree,
+mtry = mtry_val,
+probability = TRUE,
+importance = "none")
+  
+#Predicted probabilities (class "1")
+p_train <- predict(rf_model, data = X_train_df)$predictions[, "1"]
+p_test <- predict(rf_model, data = X_test_df)$predictions[, "1"]
+  
+#Train AUC for info
+train_auc <- pROC::auc(response = y_train, predictor = p_train) %>% as.numeric()
+  
+#Threshold via Youden's J (train)
+  thr <- choose_threshold_youden(y_train, p_train)
+  
+#Metrics on test
+metrics <- metrics_at(y_test, p_test, thr) %>%
+dplyr::mutate(
+dict = dict_name,
+model = "ranger_rf_broad",
+ntree = ntree,
+mtry = mtry_val,
+train_auc = train_auc,
+threshold = thr) %>%
+dplyr::select(dict, model, ntree, mtry, train_auc, threshold, dplyr::everything())
+  
+list(
+metrics   = metrics,
+rf_model  = rf_model,
+best_mtry = mtry_val )}
+
+#Broader-term tf-idf matrix size (used by glmnet, XGB, and RF)
+sizes_broad <- rbind(Broad_tfidf = dim(dtm_broad_tfidf))
+colnames(sizes_broad) <- c("n_docs", "n_terms")
+
+cat("Broader-term tf-idf matrix size (rows = documents, cols = terms):\n")
+print(sizes_broad)
+
+
+#Random Forest (ranger) on broad lemmatized TF-IDF terms
+res_broad_rf <- fit_eval_rf(dtm_broad_tfidf, "Broad_terms_tfidf", ntree = 100)
+metrics_broad_rf <- res_broad_rf$metrics
+metrics_broad_rf %>%
+  dplyr::select(dict, model, ntree, mtry, train_auc,
+                AUC, accuracy, sensitivity, specificity, F1, threshold) %>%
+  print(n = Inf)
+
+```
+
+#6. cardiffnlp/twitter-roberta-base-sentiment
+##Setting up the Python environment
+```{r}
+install.packages("reticulate")
+
+library(reticulate)
+install_miniconda()
+conda_create("r-hf")
+use_condaenv("r-hf", required = TRUE)
+
+py_install(c("transformers", "torch"), envname = "r-hf", method = "conda", pip = TRUE)
+
+
+```
+
+##Code to Run at EVERY R Session
+```{r}
+library(reticulate)
+use_condaenv("r-hf", required = TRUE)
+```
+
+##Build the RoBERTa pipeline
+```{r}
+transformers <- import("transformers")
+
+pipe <- transformers$pipeline(
+  "sentiment-analysis",
+  model = "cardiffnlp/twitter-roberta-base-sentiment-latest" )
+
+```
+
+# Testing model with sample sentences
+```{r}
+
+# ─────────────────────────────────────────────
+new_texts <- c(
+  "It was okay.",
+  "It was just fine.",
+  "It was neither good nor bad.",
+  "It was average.",
+  "It was not great but okay."
+)
+
+res2 <- pipe(new_texts)
+res_r2 <- lapply(py_to_r(res2), as.data.frame)
+res_df2 <- do.call(rbind, res_r2)
+results2 <- cbind(new_texts, res_df2)
+
+knitr::kable(results2, caption = "Testing borderline neutral sentences")
+
+```
+
+```{r}
+##Apply on Sample 2000 Reviews
+
+library(dplyr)
+library(reticulate)
+
+#Load data
+#resReviewsData <- read.csv2('/Users/tanyasrivastava/Desktop/DM/assignment3/yelpRestaurantReviews_sample.csv')
+
+#Create sample of 2000 reviews (dedupe by review_id)
+set.seed(123)
+sample_reviews <- resReviewsData %>%
+  distinct(review_id, .keep_all = TRUE) %>%
+  slice_sample(n = 2000)
+
+#Use only important columns
+sample_reviews <- sample_reviews %>% select(review_id, text)
+
+#Convert text to character & shorten long ones
+sample_reviews$text <- as.character(sample_reviews$text)
+sample_reviews$text <- substr(sample_reviews$text, 1, 1000)
+
+#Run RoBERTa model on only text column
+res <- pipe(sample_reviews$text)
+
+#Convert Python output to R dataframe
+res_r  <- lapply(py_to_r(res), as.data.frame)
+res_df <- do.call(rbind, res_r)  #columns: label, score
+
+#Combine original reviews + results
+reviews_final <- cbind(sample_reviews, res_df)
+
+#Display ONLY neat useful columns
+knitr::kable(
+  reviews_final %>%
+    select(text, label, score) %>% # ONLY these columns
+    head(10), # show first 10 rows
+  caption = "RoBERTa Sentiment Output: Only Text, Label & Score (Full Text)"
+)
+
+```
+
+```{r}
+library(dplyr)
+
+#Bring the true Yelp star rating into the RoBERTa results
+#(reviews_final has review_id, text, label, score)
+comparison_df <- reviews_final %>%
+  left_join(
+    resReviewsData %>% select(review_id, starsReview),
+    by = "review_id" )
+
+#Convert starsReview into true sentiment labels
+comparison_df <- comparison_df %>%
+  mutate(
+    true_label = case_when(
+      starsReview %in% c(1, 2) ~ "negative",
+      starsReview == 3        ~ "neutral",
+      starsReview %in% c(4, 5) ~ "positive"),
+    true_label = factor(true_label, levels = c("negative", "neutral", "positive")) )
+
+#RoBERTa prediction accuracy
+roberta_acc <- mean(comparison_df$label == comparison_df$true_label)
+roberta_acc  # this is the prediction accuracy for RoBERTa
+
+#Confusion matrix to see where it gets confused
+table(True = comparison_df$true_label,
+      Pred = comparison_df$label)
+
+#look at a few rows neatly
+comparison_df %>%
+  select(text, starsReview, true_label, label, score) %>%
+  head()
+
+```
+
+#7. chatGPT
+```{r}
+api_key <- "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"
+library(httr)
+
+ask_gpt <- function(prompt, model = "gpt-4o-mini", temperature = 0.1, max_tokens = 100 ) {
+  response <- POST(
+    url = "https://api.openai.com/v1/chat/completions",
+    add_headers(Authorization = paste("Bearer", api_key)),
+    content_type_json(),
+    encode = "json",
+    body = list(
+      model = model,
+      messages = list(list(
+        role = "user",
+        content = prompt)),
+      temperature = temperature,
+      max_tokens = max_tokens ))
+  content(response)$choices[[1]]$message$content }
+
+```
+
+
+```{r}
+testPrompt <- "Say hello"
+result_test <- ask_gpt(testPrompt)
+cat(result_test)
+```
+
+
+```{r}
+resReviewsData <- read.csv2("/Users/tanyasrivastava/Desktop/DM/assignment3/yelpRestaurantReviews_sample.csv", stringsAsFactors = FALSE)
+
+set.seed(123)   #for reproducibility
+sample_200 <- resReviewsData[sample(1:nrow(resReviewsData), 200), ]
+
+#assume stars column is named "starsReview" and text column is "text"
+reviewData <- data.frame(
+  rstars = as.integer(sample_200$starsReview),
+  revText = sample_200$text,
+  stringsAsFactors = FALSE )
+
+#quick check
+head(reviewData[, c("rstars", "revText")])
+
+#overall sentiment
+sentimentPrompt <- paste0(
+  "Provide the overall sentiment of this restaurant review as one of: ",
+  "very negative, negative, neutral, positive, or very positive.\n\n",
+  "Review text:\n" )
+
+reviewData$GPT_sentiment <- sapply(1:nrow(reviewData), function(i) {
+  Sys.sleep(0.3)
+  ask_gpt(paste0(sentimentPrompt, reviewData$revText[i])) })
+
+#aspect sentiment
+aspectPrompt <- paste0(
+  "Identify the main aspects mentioned in this restaurant review ",
+  "(such as food, service, atmosphere, price) and classify each as ",
+  "'positive', 'negative', or 'neutral'. Respond ONLY as a JSON dictionary.\n\n",
+  "Review text:\n")
+
+reviewData$GPT_aspects <- sapply(1:nrow(reviewData), function(i) {
+  Sys.sleep(0.3)
+  ask_gpt(paste0(aspectPrompt, reviewData$revText[i]), max_tokens = 200) })
+
+#star prediction
+starPrompt <- paste0(
+  "Read the following restaurant review and predict a star rating ",
+  "from 1 (very negative) to 5 (very positive). ",
+  "Return ONLY a single integer between 1 and 5, with no extra words.\n\n",
+  "Review text:\n" )
+
+#get raw GPT answers (may sometimes be '4 (positive)' etc.)
+reviewData$GPT_star_raw <- sapply(1:nrow(reviewData), function(i) {
+  Sys.sleep(0.3)
+  ask_gpt(paste0(starPrompt, reviewData$revText[i]))})
+
+#keep only the first digit in the answer and convert to numeric
+reviewData$GPT_star <- as.numeric(sub(".*?(\\d).*", "\\1", reviewData$GPT_star_raw))
+
+#quick check
+head(reviewData[, c("revText", "GPT_sentiment", "GPT_star")])
+View(reviewData)     # opens full table in RStudio
+```
+
+
+```{r}
+#evaluation metrics
+cleanData <- reviewData[!is.na(reviewData$GPT_star), ]
+
+#Calculate correlation and exact match accuracy
+correlation <- cor(cleanData$GPT_star, cleanData$rstars, use = "complete.obs")
+accuracy <- mean(round(cleanData$GPT_star) == cleanData$rstars)
+
+correlation
+accuracy
+
+head(reviewData) # Quick view of final results
+
+```
+
